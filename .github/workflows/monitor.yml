@@ -38,7 +38,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       HAS_SECRETS: ${{ secrets.NMS_CLIENT_ID != '' && secrets.CLOUDFLARE_API_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check NOTAM server and winds files
         id: check
@@ -94,7 +94,7 @@ jobs:
           set -e
           if [ $code -eq 3 ]; then echo "skipped (bulk pull limit)"; exit 0; fi
           if [ $code -ne 0 ]; then exit $code; fi
-          npx --yes wrangler@4 d1 execute vectors-notams --remote --file reload.sql --config tools/wrangler.jsonc -y > /dev/null
+          npx --yes wrangler@4.158.0 d1 execute vectors-notams --remote --file reload.sql --config tools/wrangler.jsonc -y > /dev/null
           echo "NOTAMs reloaded"
 
       - name: Report
