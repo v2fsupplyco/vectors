@@ -37,6 +37,12 @@ jobs:
         run: |
           cp index.html terms.html privacy.html site/
           cp CNAME site/ 2>/dev/null || true
+      # Taxiways, ramps and buildings for each airfield the app can show, one small file per ICAO
+      # code. From Overture Maps (OpenStreetMap data, ODbL), release 2026-12-16.
+      - name: Airfield layouts
+        run: |
+          tar -xJf data/airfields.tar.xz -C site
+          test "$(ls site/airfields | wc -l)" -gt 8000
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
