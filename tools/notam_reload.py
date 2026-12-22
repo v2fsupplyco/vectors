@@ -1,8 +1,8 @@
-"""Full NOTAM reload for the Vectors NOTAM server (run by .github/workflows/monitor.yml).
+"""Weekly NOTAM check for the Vectors NOTAM server (run by .github/workflows/monitor.yml).
 
-Downloads the NMS-API Initial Load (one bulk pull; the NMS-API allows at most one per 24 hours)
-and writes reload.sql for `wrangler d1 execute`. Refuses to run if the server's last full load
-was under 24 hours ago. Credentials come from GitHub Actions secrets via the environment.
+Downloads the NMS-API Initial Load (one bulk pull; the NMS-API allows at most one per 24 hours),
+compares it with copy.sql (the server's own NOTAMs) and writes reload.sql, the repairs, for
+`wrangler d1 execute`. Refuses to run if the server's last check was under 24 hours ago. Credentials come from GitHub Actions secrets via the environment.
 """
 import base64, json, os, sys, time, urllib.request
 
@@ -25,6 +25,7 @@ def main():
         NMS + '/v1/auth/token', data=b'grant_type=client_credentials',
         headers={**UA, 'Authorization': 'Basic ' + auth, 'Content-Type': 'application/x-www-form-urlencoded'}), timeout=30))['access_token']
 
+    time.sleep(1.5)  # the NMS-API refuses two requests within the same second
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k): return None
     try:
@@ -38,9 +39,8 @@ def main():
     with urllib.request.urlopen(urllib.request.Request(full, headers={**UA, 'Authorization': 'Bearer ' + token}), timeout=300) as r, open('il.gz', 'wb') as f:
         while chunk := r.read(1 << 20): f.write(chunk)
     print('Initial Load downloaded:', os.path.getsize('il.gz'), 'bytes')
-    sys.argv = ['notam_bootstrap.py', 'il.gz', 'reload.sql']
     import notam_bootstrap
-    notam_bootstrap.main('il.gz', 'reload.sql')
+    notam_bootstrap.main('il.gz', 'reload.sql', 'copy.sql')
     return 0
 
 if __name__ == '__main__':

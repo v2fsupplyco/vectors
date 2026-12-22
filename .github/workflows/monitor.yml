@@ -1,11 +1,14 @@
 # Hourly health check for Vectors' backends, with self-repair where possible.
 #  - Winds aloft files older than 13 h: re-runs the site/winds job.
 #  - NOTAM server: its 3-minute sync heals short outages by itself (it always asks for
-#    everything since its last good pull, up to 72 h). If the sync is over 48 h behind, or once a
-#    week to reconcile, this reloads the full NOTAM set (needs the four secrets below; never more
-#    than one bulk pull per 24 h).
+#    everything since its last good pull, up to 72 h). If the sync is over 48 h behind, or a week
+#    has passed since the last one, this compares the server with the FAA's full list and repairs
+#    the differences (needs the four secrets below; never more than one bulk pull per 24 h).
+#    Without the secrets it says so in the issue below.
 #  - Anything still wrong opens (or updates) a GitHub issue labelled "monitor", which emails the
 #    repo owner; the issue closes itself once everything is healthy again.
+#  - GitHub turns off scheduled jobs in a public repo after 60 days without a commit. The
+#    keep-running job makes a one-line commit when the last one is over 45 days old.
 # Secrets for the NOTAM reload (Settings > Secrets and variables > Actions):
 #   NMS_CLIENT_ID, NMS_CLIENT_SECRET, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
 name: Monitor backends
@@ -16,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       force_reload:
-        description: "Reload all NOTAMs now (still limited to once per 24 h)"
+        description: "Check all NOTAMs now (still limited to once per 24 h)"
         type: boolean
         default: false
 
@@ -36,7 +39,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      HAS_SECRETS: ${{ secrets.NMS_CLIENT_ID != '' && secrets.CLOUDFLARE_API_TOKEN != '' }}
+      HAS_SECRETS: ${{ secrets.NMS_CLIENT_ID != '' && secrets.NMS_CLIENT_SECRET != '' && secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -44,18 +47,21 @@ jobs:
         id: check
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, time, urllib.request
-          from datetime import datetime, timezone
+          import json, os, time, urllib.request
+          from datetime import datetime
           ua = {'User-Agent': 'Vectors monitor (support@v2fsupply.com)'}
           def get(url):
               return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=ua), timeout=30))
           def age(stamp):
               return time.time() - datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
           problems = []
+          skipped = ''
           notam_age = winds_age = None
+          full_age = 0
           try:
               h = get('https://vectors-notams.v2fsupply.workers.dev/health')
               notam_age = age(h['lastSync']) if h.get('lastSync') else 1e9
+              full_age = age(h['lastFullLoad']) if h.get('lastFullLoad') else 1e9
               if notam_age > 15 * 60:
                   err = (h.get('lastError') or {}).get('message', 'no error recorded')
                   problems.append(f"NOTAM sync is {notam_age/3600:.1f} h behind (last error: {err})")
@@ -68,8 +74,15 @@ jobs:
                   problems.append(f"Winds aloft files are {winds_age/3600:.1f} h old (run {w.get('run')})")
           except Exception as e:
               problems.append(f"Winds aloft index unreachable: {e}")
-          weekly = datetime.now(timezone.utc).weekday() == 6 and datetime.now(timezone.utc).hour == 10
-          print(f"notam_reload={'true' if (notam_age or 0) > 48 * 3600 or weekly else 'false'}")
+          # GitHub runs this every few hours rather than hourly, so "a week since the last one"
+          # rather than a set day and hour, which a run could miss.
+          due = (notam_age or 0) > 48 * 3600 or full_age > 7 * 86400
+          if due and os.environ['HAS_SECRETS'] != 'true':
+              skipped = (f"The weekly NOTAM check is being skipped: the last one was {full_age/86400:.0f} days ago. It needs four "
+                         "secrets in Settings > Secrets and variables > Actions: NMS_CLIENT_ID, NMS_CLIENT_SECRET, "
+                         "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.")
+          print(f"notam_reload={'true' if due else 'false'}")
+          print(f"skipped={skipped}")
           print(f"winds_stale={'true' if winds_age is None or winds_age > 13 * 3600 else 'false'}")
           print("problems=" + json.dumps(problems))
           PY
@@ -88,6 +101,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          npx --yes wrangler@4.158.0 d1 export vectors-notams --remote --table loc_notams --no-schema --output copy.sql --config tools/wrangler.jsonc > /dev/null
           set +e
           python3 tools/notam_reload.py
           code=$?
@@ -95,24 +109,31 @@ jobs:
           if [ $code -eq 3 ]; then echo "skipped (bulk pull limit)"; exit 0; fi
           if [ $code -ne 0 ]; then exit $code; fi
           npx --yes wrangler@4.158.0 d1 execute vectors-notams --remote --file reload.sql --config tools/wrangler.jsonc -y > /dev/null
-          echo "NOTAMs reloaded"
+          echo "NOTAMs checked and repaired"
 
       - name: Report
         if: always()
         env:
           PROBLEMS: ${{ steps.check.outputs.problems }}
+          SKIPPED: ${{ steps.check.outputs.skipped }}
           RELOAD_FAILED: ${{ steps.reload.outcome == 'failure' }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess
           problems = json.loads(os.environ.get('PROBLEMS') or '[]')
           if os.environ.get('RELOAD_FAILED') == 'true':
-              problems.append('The automatic NOTAM reload failed; see this run\'s log.')
+              problems.append('The weekly NOTAM check failed; see this run\'s log.')
           run = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           sh = lambda *a: subprocess.run(a, capture_output=True, text=True)
           sh('gh', 'label', 'create', 'monitor', '--color', 'D93F0B', '--description', 'Backend health alerts')
           found = sh('gh', 'issue', 'list', '--label', 'monitor', '--state', 'open', '--json', 'number', '-q', '.[0].number').stdout.strip()
-          if problems:
+          # The skipped check opens the issue once; it doesn't add a comment (and an email) every run.
+          news = bool(problems) or not found
+          if os.environ.get('SKIPPED'):
+              problems.append(os.environ['SKIPPED'])
+          if problems and not news:
+              print('Already reported:', *problems, sep='\n')
+          elif problems:
               body = 'The hourly check found:\n\n' + '\n'.join(f'- {p}' for p in problems) + f'\n\nRun: {run}'
               if found:
                   sh('gh', 'issue', 'comment', found, '--body', body)
@@ -125,3 +146,26 @@ jobs:
           else:
               print('healthy')
           PY
+
+  keep-running:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Commit if the repo has been quiet for 45 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          last=$(gh api "repos/$REPO/commits?sha=main&per_page=1" --jq '.[0].commit.committer.date')
+          days=$(( ($(date +%s) - $(date -d "$last" +%s)) / 86400 ))
+          echo "Last commit was $days days ago"
+          if [ "$days" -lt 45 ]; then exit 0; fi
+          # Commits made with this token don't start other workflows or republish the site.
+          file="repos/$REPO/contents/.github/still-running.txt"
+          # The first time there's no such file, and gh prints the error where the ID would be.
+          sha=$(gh api "$file?ref=main" --jq .sha 2>/dev/null) || sha=''
+          gh api -X PUT "$file" -f branch=main -f message="Keep scheduled jobs running" \
+            -f content="$(date -u +%F | base64)" ${sha:+-f sha="$sha"} > /dev/null
+          echo "Committed"
